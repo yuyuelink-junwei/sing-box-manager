@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box-manager.sh v7.0.0
+# sing-box-manager.sh v7.0.1
 # Debian / Ubuntu；x86_64 / arm64；sing-box 1.14+
 # 15 种代理入站 + WireGuard Endpoint
 # 7 种中转出站；中转路由；落地模式
@@ -8,7 +8,7 @@
 set -Euo pipefail
 umask 077
 
-VERSION="7.0.0"
+VERSION="7.0.1"
 MIN_VERSION="1.14.0"
 
 CONFIG_DIR="/etc/sing-box"
@@ -1035,6 +1035,9 @@ add_vless_reality(){
 端口：${port}
 UUID：${uuid}
 Flow：${flow:-未启用}
+Fingerprint：chrome
+Type：tcp
+Encryption：none
 SNI：${sni}
 PublicKey：${REALITY_PUBLIC_KEY}
 ShortID：${shortid}
