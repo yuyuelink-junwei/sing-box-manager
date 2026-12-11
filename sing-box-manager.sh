@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sing-box-manager.sh v7.0.1
+# sing-box-manager.sh v7.1.0
 # Debian / Ubuntu；x86_64 / arm64；sing-box 1.14+
 # 15 种代理入站 + WireGuard Endpoint
 # 7 种中转出站；中转路由；落地模式
@@ -8,7 +8,7 @@
 set -Euo pipefail
 umask 077
 
-VERSION="7.0.1"
+VERSION="7.1.0"
 MIN_VERSION="1.14.0"
 
 CONFIG_DIR="/etc/sing-box"
@@ -2321,6 +2321,182 @@ manage_service(){
   esac
 }
 
+# 二维码：解析 client-info.txt 里的分享链接（去重，按最后出现顺序，最新在最后）
+_qr_trim(){
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+_qr_collect_links(){
+  local file="$1"
+  local -n _out_links="$2"
+  _out_links=()
+  [[ -f $file ]] || return 0
+  local -a all=() rev=()
+  local -A seen=()
+  local raw_line trimmed i
+  while IFS= read -r raw_line || [[ -n $raw_line ]]; do
+    trimmed="$(_qr_trim "$raw_line")"
+    [[ $trimmed =~ ^(vless|vmess|trojan|ss|hysteria2|anytls|tuic)://.+ ]] || continue
+    all+=("$trimmed")
+  done < "$file"
+  # 从后往前去重再反转：同一链接重复出现时以最后一次的位置为准
+  for (( i=${#all[@]}-1; i>=0; i-- )); do
+    [[ -n ${seen["${all[i]}"]:-} ]] && continue
+    seen["${all[i]}"]=1
+    rev+=("${all[i]}")
+  done
+  for (( i=${#rev[@]}-1; i>=0; i-- )); do
+    _out_links+=("${rev[i]}")
+  done
+  return 0
+}
+
+# 列表标注：[协议] host:port 备注，不打印凭据部分
+_qr_label(){
+  local link="$1" scheme rest authority hostport frag=""
+  scheme="${link%%://*}"
+  if [[ $scheme == vmess ]]; then
+    local decoded="" fields="" ps="" add="" port=""
+    decoded="$(printf '%s' "${link#vmess://}" | base64 -d 2>/dev/null)" || decoded=""
+    if [[ -n $decoded ]]; then
+      if command -v jq >/dev/null 2>&1; then
+        fields="$(printf '%s' "$decoded" | jq -r '[.ps // "", .add // "", (.port // "" | tostring)] | @tsv' 2>/dev/null)" || fields=""
+      elif command -v python3 >/dev/null 2>&1; then
+        # require_system 强校验 python3，jq 缺失时用它解析 vmess JSON
+        fields="$(printf '%s' "$decoded" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("\t".join(str(d.get(k,"")).replace("\t"," ").replace("\n"," ") for k in ("ps","add","port")))' 2>/dev/null)" || fields=""
+      fi
+      IFS=$'\t' read -r ps add port <<< "$fields" || true
+    fi
+    if [[ -n $add && -n $port ]]; then
+      [[ $add == *:* && $add != \[* ]] && add="[$add]"
+      printf '[vmess] %s:%s %s' "$add" "$port" "${ps:-VMess}"
+    else
+      printf '[vmess] （无法解析地址）'
+    fi
+    return 0
+  fi
+  rest="${link#*://}"
+  [[ $rest == *'#'* ]] && frag="${rest##*#}"
+  rest="${rest%%#*}"
+  authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  hostport="${authority##*@}"
+  if [[ -n $frag ]]; then
+    printf '[%s] %s %s' "$scheme" "${hostport:-未知地址}" "$frag"
+  else
+    printf '[%s] %s' "$scheme" "${hostport:-未知地址}"
+  fi
+}
+
+_qr_ensure_cmd(){
+  if command -v qrencode >/dev/null 2>&1; then
+    return 0
+  fi
+  # 查看流程里不装包：只提示安装命令，由调用方回退打印链接
+  warn "未检测到 qrencode，无法生成二维码（不影响查看客户端配置）"
+  info "如需二维码，请手动安装：apt-get update && apt-get install -y qrencode"
+  return 1
+}
+
+_qr_render_one(){
+  local link="$1"
+  local scheme="${link%%://*}"
+  local qr_dir="${CONFIG_DIR}/qrcodes"
+  local ts hash png_file cols want_png
+  if (( ${#link} > 600 )); then
+    warn "链接较长（${#link} 字符），终端二维码可能过密；建议放大终端窗口，或生成 PNG 后扫码"
+  fi
+  cols="$(tput cols 2>/dev/null || echo 80)"
+  if [[ $cols =~ ^[0-9]+$ ]] && (( cols < 60 )); then
+    warn "当前终端宽度 ${cols} 列偏窄，二维码可能折行导致扫码失败，建议拉宽终端"
+  fi
+  if ! qrencode -t ANSIUTF8 -m 2 -l L -- "$link"; then
+    warn "终端二维码生成失败（可能链接过长超出容量），回退打印分享链接："
+    echo "$link"
+  fi
+  read -r -p "是否同时生成 PNG 二维码文件？[y/N]：" want_png || { info "检测到 stdin EOF，跳过 PNG"; return 0; }
+  [[ $want_png =~ ^[Yy]$ ]] || return 0
+  mkdir -p "$qr_dir" || { warn "创建二维码目录失败：${qr_dir}"; return 0; }
+  chmod 700 "$qr_dir" || warn "设置二维码目录权限失败：${qr_dir}"
+  ts="$(date +%Y%m%d-%H%M%S)"
+  hash="$(printf '%s' "$link" | sha256sum | awk '{print substr($1,1,8)}')" || hash="$(date +%s)"
+  png_file="${qr_dir}/qr-${scheme}-${ts}-${hash}.png"
+  if qrencode -t PNG -l L -m 2 -s 8 -o "$png_file" -- "$link"; then
+    chmod 600 "$png_file" || warn "设置 PNG 权限失败：${png_file}"
+    success "PNG 二维码已生成：${png_file}（权限 600，请妥善保管，勿外传）"
+  else
+    warn "PNG 二维码生成失败，已跳过"
+  fi
+  return 0
+}
+
+# 查看客户端配置时先列节点并给最新一条出码；原文输 v 再用 less 看
+_qr_maybe_show(){
+  local -a links=()
+  _qr_collect_links "$CLIENT_FILE" links
+  local last_idx=-1 latest="" have_qr=0
+  local i marker choice=""
+  if (( ${#links[@]} > 0 )); then
+    last_idx=$(( ${#links[@]} - 1 ))
+    latest="${links[last_idx]}"
+    echo
+    echo "可生成二维码的节点（已去重；含历史记录，已删除节点的旧链接可能仍在列）："
+    for i in "${!links[@]}"; do
+      marker=""
+      (( i == last_idx )) && marker="  ← 最新"
+      printf '  #%d %s%s\n' "$((i + 1))" "$(_qr_label "${links[i]}")" "$marker"
+    done
+    if _qr_ensure_cmd; then
+      have_qr=1
+      echo
+      info "正在生成最新一条二维码：$(_qr_label "$latest")"
+      _qr_render_one "$latest" || warn "二维码生成失败，已跳过，不影响查看功能"
+    else
+      echo
+      info "二维码未生成，最新一条分享链接如下，可复制导入："
+      echo "$latest"
+    fi
+  else
+    echo
+    info "未找到可生成二维码的分享链接"
+  fi
+  # 选项循环：编号生成/打印其他节点，v 看原文，回车结束；序号用 10# 防 08/09 八进制报错
+  while true; do
+    if (( ${#links[@]} > 0 )); then
+      read -r -p "输入编号生成其他节点二维码，v 查看客户端配置原文，回车结束：" choice || { info "检测到 stdin EOF，结束查看"; return 0; }
+    else
+      read -r -p "v 查看客户端配置原文，回车结束：" choice || { info "检测到 stdin EOF，结束查看"; return 0; }
+    fi
+    if [[ -z $choice || $choice == [Qq] ]]; then
+      break
+    fi
+    if [[ $choice == [Vv] ]]; then
+      less "$CLIENT_FILE"
+      continue
+    fi
+    if ! [[ $choice =~ ^[0-9]{1,9}$ ]]; then
+      warn "输入无效，请输入编号、v，或回车结束"
+      continue
+    fi
+    choice=$((10#$choice))
+    if (( choice < 1 || choice > ${#links[@]} )); then
+      warn "编号无效，请输入 1-${#links[@]}、v，或回车结束"
+      continue
+    fi
+    if (( have_qr )); then
+      info "正在生成二维码：#${choice} $(_qr_label "${links[$((choice - 1))]}")"
+      _qr_render_one "${links[$((choice - 1))]}" || warn "二维码生成失败，已跳过，不影响查看功能"
+    else
+      info "#${choice} $(_qr_label "${links[$((choice - 1))]}") 分享链接如下，可复制导入："
+      echo "${links[$((choice - 1))]}"
+    fi
+  done
+  return 0
+}
+
 # 36. 客户端配置（二次确认）
 show_client_info(){
   echo
@@ -2328,7 +2504,7 @@ show_client_info(){
   read -r -p "客户端配置包含敏感信息，确认查看？[y/N]：" answer || { info "检测到 stdin EOF，取消查看"; return 0; }
   [[ $answer =~ ^[Yy]$ ]] || { info "已取消查看"; return; }
   if [[ -f $CLIENT_FILE ]]; then
-    less "$CLIENT_FILE"
+    _qr_maybe_show
   else
     warn "尚无客户端配置"
   fi
