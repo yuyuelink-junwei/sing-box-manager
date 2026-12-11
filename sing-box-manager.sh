@@ -2361,8 +2361,13 @@ _qr_label(){
   if [[ $scheme == vmess ]]; then
     local decoded="" fields="" ps="" add="" port=""
     decoded="$(printf '%s' "${link#vmess://}" | base64 -d 2>/dev/null)" || decoded=""
-    if [[ -n $decoded ]] && command -v jq >/dev/null 2>&1; then
-      fields="$(printf '%s' "$decoded" | jq -r '[.ps // "", .add // "", (.port // "" | tostring)] | @tsv' 2>/dev/null)" || fields=""
+    if [[ -n $decoded ]]; then
+      if command -v jq >/dev/null 2>&1; then
+        fields="$(printf '%s' "$decoded" | jq -r '[.ps // "", .add // "", (.port // "" | tostring)] | @tsv' 2>/dev/null)" || fields=""
+      elif command -v python3 >/dev/null 2>&1; then
+        # require_system 强校验 python3，jq 缺失时用它解析 vmess JSON
+        fields="$(printf '%s' "$decoded" | python3 -c 'import sys,json; d=json.load(sys.stdin); print("\t".join(str(d.get(k,"")).replace("\t"," ").replace("\n"," ") for k in ("ps","add","port")))' 2>/dev/null)" || fields=""
+      fi
       IFS=$'\t' read -r ps add port <<< "$fields" || true
     fi
     if [[ -n $add && -n $port ]]; then
@@ -2390,19 +2395,9 @@ _qr_ensure_cmd(){
   if command -v qrencode >/dev/null 2>&1; then
     return 0
   fi
+  # 查看流程里不装包：只提示安装命令，由调用方回退打印链接
   warn "未检测到 qrencode，无法生成二维码（不影响查看客户端配置）"
-  info "可手动安装：apt-get update && apt-get install -y qrencode"
-  local ans
-  read -r -p "是否现在安装 qrencode？[y/N]：" ans || { info "检测到 stdin EOF，跳过二维码"; return 1; }
-  [[ $ans =~ ^[Yy]$ ]] || { info "已跳过二维码生成"; return 1; }
-  export DEBIAN_FRONTEND=noninteractive
-  if apt-get update && apt-get install -y qrencode; then
-    if command -v qrencode >/dev/null 2>&1; then
-      success "qrencode 安装成功"
-      return 0
-    fi
-  fi
-  warn "qrencode 安装失败，已降级跳过二维码生成"
+  info "如需二维码，请手动安装：apt-get update && apt-get install -y qrencode"
   return 1
 }
 
@@ -2438,47 +2433,66 @@ _qr_render_one(){
   return 0
 }
 
-# 查看客户端配置后自动生成二维码：列出节点后直接给最新一条出码，可再选其他编号
+# 查看客户端配置时先列节点并给最新一条出码；原文输 v 再用 less 看
 _qr_maybe_show(){
   local -a links=()
   _qr_collect_links "$CLIENT_FILE" links
-  (( ${#links[@]} > 0 )) || return 0
-  local last_idx=$(( ${#links[@]} - 1 ))
-  local latest="${links[last_idx]}"
+  local last_idx=-1 latest="" have_qr=0
   local i marker choice=""
-  echo
-  echo "可生成二维码的节点（已去重；含历史记录，已删除节点的旧链接可能仍在列）："
-  for i in "${!links[@]}"; do
-    marker=""
-    (( i == last_idx )) && marker="  ← 最新"
-    printf '  #%d %s%s\n' "$((i + 1))" "$(_qr_label "${links[i]}")" "$marker"
-  done
-  if ! _qr_ensure_cmd; then
+  if (( ${#links[@]} > 0 )); then
+    last_idx=$(( ${#links[@]} - 1 ))
+    latest="${links[last_idx]}"
     echo
-    info "二维码未生成，最新一条分享链接如下，可复制导入："
-    echo "$latest"
-    return 0
+    echo "可生成二维码的节点（已去重；含历史记录，已删除节点的旧链接可能仍在列）："
+    for i in "${!links[@]}"; do
+      marker=""
+      (( i == last_idx )) && marker="  ← 最新"
+      printf '  #%d %s%s\n' "$((i + 1))" "$(_qr_label "${links[i]}")" "$marker"
+    done
+    if _qr_ensure_cmd; then
+      have_qr=1
+      echo
+      info "正在生成最新一条二维码：$(_qr_label "$latest")"
+      _qr_render_one "$latest" || warn "二维码生成失败，已跳过，不影响查看功能"
+    else
+      echo
+      info "二维码未生成，最新一条分享链接如下，可复制导入："
+      echo "$latest"
+    fi
+  else
+    echo
+    info "未找到可生成二维码的分享链接"
   fi
-  echo
-  info "正在生成最新一条二维码：$(_qr_label "$latest")"
-  _qr_render_one "$latest" || warn "二维码生成失败，已跳过，不影响查看功能"
-  # 可选：再选其他编号生成，序号用 10# 防 08/09 八进制报错
-  while (( ${#links[@]} > 1 )); do
-    read -r -p "如需其他节点二维码，输入编号（回车结束）：" choice || { info "检测到 stdin EOF，结束二维码"; return 0; }
+  # 选项循环：编号生成/打印其他节点，v 看原文，回车结束；序号用 10# 防 08/09 八进制报错
+  while true; do
+    if (( ${#links[@]} > 0 )); then
+      read -r -p "输入编号生成其他节点二维码，v 查看客户端配置原文，回车结束：" choice || { info "检测到 stdin EOF，结束查看"; return 0; }
+    else
+      read -r -p "v 查看客户端配置原文，回车结束：" choice || { info "检测到 stdin EOF，结束查看"; return 0; }
+    fi
     if [[ -z $choice || $choice == [Qq] ]]; then
       break
     fi
+    if [[ $choice == [Vv] ]]; then
+      less "$CLIENT_FILE"
+      continue
+    fi
     if ! [[ $choice =~ ^[0-9]{1,9}$ ]]; then
-      warn "编号无效，请输入 1-${#links[@]}，或回车结束"
+      warn "输入无效，请输入编号、v，或回车结束"
       continue
     fi
     choice=$((10#$choice))
     if (( choice < 1 || choice > ${#links[@]} )); then
-      warn "编号无效，请输入 1-${#links[@]}，或回车结束"
+      warn "编号无效，请输入 1-${#links[@]}、v，或回车结束"
       continue
     fi
-    info "正在生成二维码：#${choice} $(_qr_label "${links[$((choice - 1))]}")"
-    _qr_render_one "${links[$((choice - 1))]}" || warn "二维码生成失败，已跳过，不影响查看功能"
+    if (( have_qr )); then
+      info "正在生成二维码：#${choice} $(_qr_label "${links[$((choice - 1))]}")"
+      _qr_render_one "${links[$((choice - 1))]}" || warn "二维码生成失败，已跳过，不影响查看功能"
+    else
+      info "#${choice} $(_qr_label "${links[$((choice - 1))]}") 分享链接如下，可复制导入："
+      echo "${links[$((choice - 1))]}"
+    fi
   done
   return 0
 }
@@ -2490,7 +2504,6 @@ show_client_info(){
   read -r -p "客户端配置包含敏感信息，确认查看？[y/N]：" answer || { info "检测到 stdin EOF，取消查看"; return 0; }
   [[ $answer =~ ^[Yy]$ ]] || { info "已取消查看"; return; }
   if [[ -f $CLIENT_FILE ]]; then
-    less "$CLIENT_FILE"
     _qr_maybe_show
   else
     warn "尚无客户端配置"
